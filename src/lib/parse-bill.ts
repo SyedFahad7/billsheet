@@ -1,18 +1,51 @@
 import type { OcrPage, OcrWord, SheetData } from "@/lib/types";
 
-const AMOUNT = /(?:₹|rs\.?|inr)?\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s*$/i;
-const DATE = /\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})\b/;
+const MONEY = /(?:₹|rs\.?|inr)?\s*(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+\.\d{2}|\d{1,6})\s*$/i;
+const DATE = /\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4}|MM\/DD\/YYYY)\b/i;
 const TOTAL = /\b(?:grand\s*)?total\b/i;
-const QTY = /\b(?:qty|quantity|nos?|pcs?)\b/i;
-const HEADERISH = /^(item|particulars?|description|desc|qty|quantity|rate|price|amt|amount|total|hsn|gst|cgst|sgst|igst|tax|disc|discount|sn|s\.?no|no\.?)$/i;
+const TAX = /\b(?:tax|gst|cgst|sgst|igst|vat)\b/i;
+const HEADERISH =
+  /^(item|particulars?|description|desc|qty|quantity|rate|price|amt|amount|total|hsn|gst|cgst|sgst|igst|tax|disc|discount|sn|s\.?no|no\.?)$/i;
+const JUNK = /^[\s|./\\:;_\-~•·'`"'=*]+$/;
+const LETTERS = /[a-zA-Z]/;
 
-function looksLikeHeader(text: string): boolean {
-  return HEADERISH.test(text.trim());
+export function cleanOcrText(raw: string): string {
+  return raw
+    .replace(/[|]/g, " ")
+    .replace(/([.\-_=eE~•·])\1{3,}/g, " ")
+    .replace(/(.)\1{6,}/g, "$1")
+    .replace(/[^\S\n]+/g, " ")
+    .replace(/\s+([.,])/g, "$1")
+    .trim();
+}
+
+function isJunkLine(line: string): boolean {
+  const text = cleanOcrText(line);
+  if (!text || JUNK.test(text)) return true;
+  if (text.length <= 2 && !/\d/.test(text)) return true;
+  const letters = (text.match(/[a-zA-Z]/g) ?? []).length;
+  const digits = (text.match(/\d/g) ?? []).length;
+  const noise = (text.match(/[^a-zA-Z0-9.,₹\s/-]/g) ?? []).length;
+  if (letters + digits === 0) return true;
+  if (text.length >= 4 && noise > letters + digits) return true;
+  return false;
+}
+
+function splitDescriptionAmount(line: string): [string, string] {
+  const text = cleanOcrText(line);
+  const match = text.match(MONEY);
+  if (!match || match.index === undefined) return [text, ""];
+
+  const amount = match[1];
+  const details = text.slice(0, match.index).replace(/[.\-_=:]+\s*$/, "").trim();
+  if (!details) return [text, ""];
+  return [details, amount];
 }
 
 function groupWordsIntoRows(words: OcrWord[]): OcrWord[][] {
   const usable = words
-    .filter((word) => word.text.trim() && word.confidence >= 25)
+    .map((word) => ({ ...word, text: cleanOcrText(word.text) }))
+    .filter((word) => word.text && word.confidence >= 40 && !JUNK.test(word.text))
     .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
 
   if (usable.length === 0) return [];
@@ -26,7 +59,7 @@ function groupWordsIntoRows(words: OcrWord[]): OcrWord[][] {
     const word = usable[i];
     const mid = (word.y0 + word.y1) / 2;
     const wordHeight = Math.max(word.y1 - word.y0, 14);
-    const threshold = Math.max(height, wordHeight) * 0.7;
+    const threshold = Math.max(height, wordHeight) * 0.65;
     if (Math.abs(mid - band) <= threshold) {
       current.push(word);
       band = (band * current.length + mid) / (current.length + 1);
@@ -42,123 +75,95 @@ function groupWordsIntoRows(words: OcrWord[]): OcrWord[][] {
   return rows;
 }
 
-function splitRowIntoCells(row: OcrWord[]): string[] {
-  if (row.length === 0) return [];
-  const gaps: number[] = [];
-  for (let i = 1; i < row.length; i += 1) {
-    gaps.push(row[i].x0 - row[i - 1].x1);
-  }
-  const medianGap = gaps.length
-    ? [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)]
-    : 12;
-  const splitAt = Math.max(medianGap * 2.4, 22);
-
-  const cells: string[] = [row[0].text];
-  for (let i = 1; i < row.length; i += 1) {
-    const gap = row[i].x0 - row[i - 1].x1;
-    if (gap > splitAt) {
-      cells.push(row[i].text);
-    } else {
-      cells[cells.length - 1] = `${cells[cells.length - 1]} ${row[i].text}`.trim();
-    }
-  }
-  return cells;
+function rowsFromWords(words: OcrWord[]): string[][] {
+  return groupWordsIntoRows(words)
+    .map((row) => {
+      const line = row.map((word) => word.text).join(" ");
+      return splitDescriptionAmount(line);
+    })
+    .filter(([details, amount]) => details || amount)
+    .filter(([details]) => !isJunkLine(details));
 }
 
-function normalizeGrid(rows: string[][]): string[][] {
-  const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
-  return rows.map((row) => {
-    const next = row.map((cell) => cell.trim());
-    while (next.length < width) next.push("");
-    return next;
-  });
+function rowsFromLines(lines: string[]): string[][] {
+  return lines
+    .map(cleanOcrText)
+    .filter((line) => line && !isJunkLine(line))
+    .map(splitDescriptionAmount)
+    .filter(([details, amount]) => details || amount);
 }
 
-function inferHeaders(grid: string[][]): string[][] {
-  if (grid.length === 0) return grid;
-  const first = grid[0];
-  const headerHits = first.filter((cell) => looksLikeHeader(cell)).length;
-  if (headerHits >= Math.max(1, Math.ceil(first.length / 3))) {
-    return [first.map((cell, i) => cell || `Column ${i + 1}`), ...grid.slice(1)];
+function looksLikeHeader(text: string): boolean {
+  return HEADERISH.test(text.trim());
+}
+
+function withHeaders(body: string[][]): string[][] {
+  if (body.length === 0) return [["Details", "Amount"]];
+  const first = body[0];
+  if (looksLikeHeader(first[0] ?? "") || looksLikeHeader(first[1] ?? "")) {
+    return [first.map((cell, i) => cell || (i === 1 ? "Amount" : "Details")), ...body.slice(1)];
   }
-
-  const hasAmounts = grid.some((row) => AMOUNT.test(row[row.length - 1] ?? ""));
-  if (first.length <= 2 && hasAmounts) {
-    return [["Details", "Amount"], ...grid];
-  }
-
-  return [
-    first.map((_, i) => {
-      if (i === 0) return "Details";
-      if (i === first.length - 1) return "Amount";
-      return `Column ${i + 1}`;
-    }),
-    ...grid,
-  ];
+  return [["Details", "Amount"], ...body];
 }
 
-function linesToSheet(lines: string[]): string[][] {
-  const body = lines
-    .map((line) => line.replace(/\s+/g, " ").trim())
-    .filter(Boolean)
-    .map((line) => {
-      const amount = line.match(AMOUNT);
-      if (amount && line.length - amount[0].length > 2) {
-        return [line.slice(0, line.length - amount[0].length).trim(), amount[1]];
-      }
-      return [line, ""];
-    });
-
-  return body.length ? [["Details", "Amount"], ...body] : [["Details", "Amount"]];
-}
-
-function pickField(lines: string[], test: RegExp): string {
-  for (const line of lines) {
-    if (test.test(line)) {
-      return line.replace(test, "").replace(/^[:\-\s]+/, "").trim() || line;
-    }
+function pickAmount(lines: string[], test: RegExp): string {
+  for (const line of [...lines].reverse()) {
+    if (!test.test(line)) continue;
+    const [, amount] = splitDescriptionAmount(line);
+    if (amount) return amount;
   }
   return "";
 }
 
-function summaryRows(pages: OcrPage[]): string[][] {
-  const lines = pages.flatMap((page) => page.lines);
+function summaryRows(pages: OcrPage[], billRows: string[][]): string[][] {
+  const lines = pages.flatMap((page) => page.lines.map(cleanOcrText)).filter(Boolean);
   const dateLine = lines.find((line) => DATE.test(line)) ?? "";
-  const totalLine = [...lines].reverse().find((line) => TOTAL.test(line)) ?? "";
-  const qtyHint = lines.find((line) => QTY.test(line)) ?? "";
+  const shop =
+    billRows.find(([details]) => LETTERS.test(details) && !DATE.test(details) && !MONEY.test(details) && details.length > 2)?.[0] ??
+    "";
 
-  const rows: string[][] = [
+  return [
     ["Field", "Value"],
+    ["Shop", shop && !/^(cash|bill|invoice|receipt)$/i.test(shop) ? shop : ""],
     ["Date", dateLine.match(DATE)?.[1] ?? ""],
-    ["Total", totalLine.match(AMOUNT)?.[1] ?? pickField(lines, TOTAL)],
+    ["Tax", pickAmount(lines, TAX)],
+    ["Total", pickAmount(lines, TOTAL)],
   ];
-  if (qtyHint) rows.push(["Notes", qtyHint]);
-  return rows;
 }
 
 export function pagesToWorkbook(pages: OcrPage[]): SheetData[] {
   const allWords = pages.flatMap((page) => page.words);
-  const allLines = pages.flatMap((page) => page.lines).filter((line) => line.trim());
+  const allLines = pages
+    .flatMap((page) => page.lines)
+    .map(cleanOcrText)
+    .filter((line) => line && !isJunkLine(line));
 
-  let billRows: string[][];
-  if (allWords.length >= 6) {
-    const clustered = groupWordsIntoRows(allWords).map(splitRowIntoCells).filter((row) => row.some(Boolean));
-    billRows = inferHeaders(normalizeGrid(clustered));
-  } else {
-    billRows = linesToSheet(allLines);
-  }
+  const fromWords = allWords.length >= 4 ? rowsFromWords(allWords) : [];
+  const fromLines = rowsFromLines(allLines);
+  const amountCount = (rows: string[][]) => rows.filter(([, amount]) => Boolean(amount)).length;
+  const body =
+    amountCount(fromWords) > amountCount(fromLines) ||
+    (amountCount(fromWords) === amountCount(fromLines) && fromWords.length >= fromLines.length)
+      ? fromWords.length
+        ? fromWords
+        : fromLines
+      : fromLines;
+  const billRows = withHeaders(body);
 
-  const fullText: string[][] = [["Line", "Text"], ...allLines.map((line, i) => [String(i + 1), line])];
-  if (fullText.length === 1) {
-    const fallback = pages.map((page) => page.text.trim()).filter(Boolean).join("\n");
-    fallback.split(/\n/).forEach((line, i) => {
-      if (line.trim()) fullText.push([String(i + 1), line.trim()]);
-    });
-  }
+  const fullText: string[][] = [
+    ["Line", "Text"],
+    ...allLines.map((line, i) => [String(i + 1), line]),
+  ];
 
   return [
     { name: "Bill", rows: billRows },
-    { name: "Summary", rows: summaryRows(pages) },
-    { name: "Full text", rows: fullText.length > 1 ? fullText : [["Line", "Text"], ["1", "Nothing readable yet. Try more light, or type the bill in."]] },
+    { name: "Summary", rows: summaryRows(pages, billRows.slice(1)) },
+    {
+      name: "Full text",
+      rows:
+        fullText.length > 1
+          ? fullText
+          : [["Line", "Text"], ["1", "Nothing readable yet. Try more light, or type the bill in."]],
+    },
   ];
 }

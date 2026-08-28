@@ -93,8 +93,9 @@ async function getWorker(onProgress?: (progress: ScanProgress) => void) {
         },
       });
       await worker.setParameters({
-        tessedit_pageseg_mode: Tesseract.PSM.AUTO,
+        tessedit_pageseg_mode: Tesseract.PSM.SINGLE_COLUMN,
         preserve_interword_spaces: "1",
+        tessedit_char_blacklist: "|[]{}",
       });
       return worker;
     })();
@@ -108,13 +109,9 @@ export async function recognizeImage(
 ): Promise<OcrPage> {
   const worker = await getWorker(onProgress);
   onProgress?.({ stage: "Reading the bill…", percent: 40 });
-  const result = (await worker.recognize(
-    image,
-    { rotateAuto: true },
-    { text: true, tsv: true, blocks: true },
-  )) as RecognizePayload;
+  const result = (await worker.recognize(image, {}, { text: true, tsv: true, blocks: true })) as RecognizePayload;
   const text = result.data?.text?.trim() ?? "";
-  const words = wordsFromResult(result);
+  const words = wordsFromResult(result).filter((word) => word.confidence >= 40);
   const lines = text
     .split(/\n/)
     .map((line) => line.replace(/\s+/g, " ").trim())
