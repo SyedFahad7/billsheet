@@ -169,6 +169,73 @@ function invoiceSummary(lines: string[], text: string, items: string[][]): strin
 
 const GST_HEADERS = ["Sr", "Product", "HSN", "Qty", "Rate", "Taxable", "GST %", "GST Amt", "Total"];
 
+function groupWordRows(words: OcrWord[]): OcrWord[][] {
+  const usable = words
+    .map((word) => ({ ...word, text: cleanOcrText(word.text) }))
+    .filter((word) => word.text && !JUNK.test(word.text) && !LOGO_ONLY.test(word.text))
+    .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+
+  if (usable.length === 0) return [];
+
+  const rows: OcrWord[][] = [];
+  let current: OcrWord[] = [usable[0]];
+  let band = (usable[0].y0 + usable[0].y1) / 2;
+  let height = Math.max(usable[0].y1 - usable[0].y0, 14);
+
+  for (let i = 1; i < usable.length; i += 1) {
+    const word = usable[i];
+    const mid = (word.y0 + word.y1) / 2;
+    const wordHeight = Math.max(word.y1 - word.y0, 14);
+    const threshold = Math.max(height, wordHeight) * 0.7;
+    if (Math.abs(mid - band) <= threshold) {
+      current.push(word);
+      band = (band * current.length + mid) / (current.length + 1);
+      height = (height + wordHeight) / 2;
+    } else {
+      rows.push(current.sort((a, b) => a.x0 - b.x0));
+      current = [word];
+      band = mid;
+      height = wordHeight;
+    }
+  }
+  rows.push(current.sort((a, b) => a.x0 - b.x0));
+  return rows;
+}
+
+function readableName(text: string): boolean {
+  const letters = (text.match(/[A-Za-z]/g) ?? []).length;
+  const noise = (text.match(/[^A-Za-z0-9.,₹\s/-]/g) ?? []).length;
+  return letters >= 3 && letters > noise;
+}
+
+function receiptRowsFromWords(words: OcrWord[]): string[][] {
+  const body = groupWordRows(words)
+    .map((row) => {
+      const rightEdge = Math.max(...row.map((word) => word.x1));
+      const cut = rightEdge * 0.58;
+      const left = row.filter((word) => (word.x0 + word.x1) / 2 < cut);
+      const right = row.filter((word) => (word.x0 + word.x1) / 2 >= cut);
+      const leftText = cleanOcrText(left.map((word) => word.text).join(" ")).replace(/[.\-_=]{2,}/g, " ").trim();
+      const rightText = right.map((word) => word.text).join(" ");
+      const amount = extractMoney(rightText).at(-1) ?? extractMoney(`${leftText} ${rightText}`).at(-1) ?? "";
+      let details = leftText.replace(amount, "").trim();
+      if (!readableName(details)) {
+        details = left
+          .filter((word) => word.confidence >= 55 && /[A-Za-z]{3,}/.test(word.text))
+          .map((word) => word.text)
+          .join(" ");
+      }
+      return [details, amount];
+    })
+    .filter(([details, amount]) => (details && !isJunkLine(details)) || amount);
+
+  return body.length ? [["Details", "Amount"], ...body] : [["Details", "Amount"]];
+}
+
+function rowQuality(rows: string[][]): number {
+  return rows.filter(([details, amount]) => Boolean(amount) && readableName(details ?? "")).length;
+}
+
 function receiptRows(lines: string[]): string[][] {
   const body = lines
     .filter((line) => !SKIP_LINE.test(line) && !LOGO_ONLY.test(line))
@@ -197,9 +264,12 @@ function receiptSummary(lines: string[], text: string, billRows: string[][]): st
       "",
   );
   const afterTax = lines.find((line) => /after\s*tax|grand\s*total|total amount/i.test(line));
+  const totalFromSheet = billRows.find(([details]) => /^total\b/i.test(details ?? ""))?.[1];
+  const taxFromSheet = billRows.find(([details]) => /^(tax|gst)\b/i.test(details ?? ""))?.[1];
   const total =
-    (afterTax ? extractMoney(afterTax).at(-1) : undefined) ??
-    [...extractMoney(text)].sort((a, b) => moneyValue(b) - moneyValue(a))[0] ??
+    totalFromSheet ||
+    (afterTax ? extractMoney(afterTax).at(-1) : undefined) ||
+    [...extractMoney(text)].sort((a, b) => moneyValue(b) - moneyValue(a))[0] ||
     "";
   const taxLine = lines.find((line) => /\b(?:total\s*tax|tax|gst|igst|cgst)\b/i.test(line) && extractMoney(line).length);
   return [
@@ -207,42 +277,16 @@ function receiptSummary(lines: string[], text: string, billRows: string[][]): st
     ["Shop", shop],
     ["Invoice no.", text.match(INVOICE_NO)?.[1] ?? ""],
     ["Date", date],
-    ["Tax", taxLine ? extractMoney(taxLine).at(-1) ?? "" : ""],
+    ["Tax", taxFromSheet || (taxLine ? extractMoney(taxLine).at(-1) ?? "" : "")],
     ["Total", total],
   ];
 }
 
 function groupWordsIntoRows(words: OcrWord[]): string[] {
-  const usable = words
-    .map((word) => ({ ...word, text: cleanOcrText(word.text) }))
-    .filter((word) => word.text && word.confidence >= 35 && !JUNK.test(word.text) && !LOGO_ONLY.test(word.text))
-    .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
-
-  if (usable.length === 0) return [];
-
-  const rows: OcrWord[][] = [];
-  let current: OcrWord[] = [usable[0]];
-  let band = (usable[0].y0 + usable[0].y1) / 2;
-  let height = Math.max(usable[0].y1 - usable[0].y0, 14);
-
-  for (let i = 1; i < usable.length; i += 1) {
-    const word = usable[i];
-    const mid = (word.y0 + word.y1) / 2;
-    const wordHeight = Math.max(word.y1 - word.y0, 14);
-    const threshold = Math.max(height, wordHeight) * 0.65;
-    if (Math.abs(mid - band) <= threshold) {
-      current.push(word);
-      band = (band * current.length + mid) / (current.length + 1);
-      height = (height + wordHeight) / 2;
-    } else {
-      rows.push(current.sort((a, b) => a.x0 - b.x0));
-      current = [word];
-      band = mid;
-      height = wordHeight;
-    }
-  }
-  rows.push(current.sort((a, b) => a.x0 - b.x0));
-  return rows.map((row) => row.map((word) => word.text).join(" ")).map(cleanOcrText).filter(Boolean);
+  return groupWordRows(words)
+    .map((row) => row.map((word) => word.text).join(" "))
+    .map(cleanOcrText)
+    .filter(Boolean);
 }
 
 function collectLines(pages: OcrPage[]): string[] {
@@ -264,7 +308,14 @@ export function pagesToWorkbook(pages: OcrPage[]): SheetData[] {
   const uniqueItems = items.filter((row, index, all) => all.findIndex((other) => other[1] === row[1] && other[8] === row[8]) === index);
 
   const gst = looksLikeGst(text) || uniqueItems.length >= 1;
-  const billRows = gst && uniqueItems.length ? [GST_HEADERS, ...uniqueItems] : receiptRows(lines);
+  const spatial = receiptRowsFromWords(pages.flatMap((page) => page.words));
+  const linear = receiptRows(lines);
+  const billRows =
+    gst && uniqueItems.length
+      ? [GST_HEADERS, ...uniqueItems]
+      : rowQuality(spatial) >= rowQuality(linear)
+        ? spatial
+        : linear;
   const summary = gst
     ? invoiceSummary(lines, text, uniqueItems)
     : receiptSummary(lines, text, billRows.slice(1));

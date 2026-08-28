@@ -1,5 +1,5 @@
-const MIN_WIDTH = 1400;
-const MAX_WIDTH = 2200;
+const MIN_WIDTH = 1600;
+const MAX_WIDTH = 2400;
 
 function loadImage(src: Blob | string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -10,125 +10,138 @@ function loadImage(src: Blob | string): Promise<HTMLImageElement> {
   });
 }
 
-function toCanvas(source: HTMLImageElement | HTMLCanvasElement): HTMLCanvasElement {
-  const width = source instanceof HTMLImageElement ? source.width : source.width;
-  const height = source instanceof HTMLImageElement ? source.height : source.height;
+function sourceSize(source: HTMLImageElement | HTMLCanvasElement) {
+  return {
+    width: source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width,
+    height: source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height,
+  };
+}
+
+function drawOnWhite(source: HTMLImageElement | HTMLCanvasElement): HTMLCanvasElement {
+  const { width, height } = sourceSize(source);
   let scale = 1;
   if (width < MIN_WIDTH) scale = MIN_WIDTH / width;
   if (width * scale > MAX_WIDTH) scale = MAX_WIDTH / width;
 
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(width * scale);
-  canvas.height = Math.round(height * scale);
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new Error("This browser cannot prepare images.");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
 
-function grayscaleAndContrast(data: Uint8ClampedArray) {
-  let min = 255;
-  let max = 0;
-  const gray = new Float32Array(data.length / 4);
-  for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
-    const value = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
-    gray[p] = value;
-    if (value < min) min = value;
-    if (value > max) max = value;
+function cropToInk(canvas: HTMLCanvasElement): HTMLCanvasElement {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return canvas;
+  const { width, height } = canvas;
+  const { data } = ctx.getImageData(0, 0, width, height);
+
+  let minX = width;
+  let minY = height;
+  let maxX = 0;
+  let maxY = 0;
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      if (data[i] > 236 && data[i + 1] > 236 && data[i + 2] > 236) continue;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
   }
 
-  const range = Math.max(max - min, 1);
-  const alreadyCrisp = range > 140;
-  const lift = alreadyCrisp ? 1 : 1.18;
+  if (maxX <= minX || maxY <= minY) return canvas;
 
-  for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
-    let value = ((gray[p] - min) / range) * 255;
-    value = Math.min(255, Math.max(0, (value - 128) * lift + 128));
+  const padX = Math.round((maxX - minX) * 0.04);
+  const padY = Math.round((maxY - minY) * 0.03);
+  minX = Math.max(0, minX - padX);
+  minY = Math.max(0, minY - padY);
+  maxX = Math.min(width - 1, maxX + padX);
+  maxY = Math.min(height - 1, maxY + padY);
+
+  const cropped = document.createElement("canvas");
+  cropped.width = maxX - minX + 1;
+  cropped.height = maxY - minY + 1;
+  const next = cropped.getContext("2d");
+  if (!next) return canvas;
+  next.fillStyle = "#ffffff";
+  next.fillRect(0, 0, cropped.width, cropped.height);
+  next.drawImage(canvas, minX, minY, cropped.width, cropped.height, 0, 0, cropped.width, cropped.height);
+  return cropped;
+}
+
+function grayscale(data: Uint8ClampedArray) {
+  for (let i = 0; i < data.length; i += 4) {
+    const value = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
     data[i] = data[i + 1] = data[i + 2] = value;
   }
 }
 
 /**
- * Receipts often fill the gap between item and price with dots.
- * Tesseract reads those as long runs of "e" / "|". Wipe thin dotted rows.
+ * Only wipe leader dots in the middle of the line so item names
+ * on the left and prices on the right stay intact.
  */
-function eraseDottedLeaders(data: Uint8ClampedArray, width: number, height: number) {
-  const darkAt = (x: number, y: number) => data[(y * width + x) * 4] < 90;
+function eraseMidlineDots(data: Uint8ClampedArray, width: number, height: number) {
+  const leftKeep = Math.floor(width * 0.2);
+  const rightKeep = Math.floor(width * 0.8);
+  const darkAt = (x: number, y: number) => data[(y * width + x) * 4] < 110;
 
   for (let y = 0; y < height; y += 1) {
     let transitions = 0;
-    let darkPixels = 0;
     let prev = false;
-    let longestRun = 0;
-    let run = 0;
-
-    for (let x = 0; x < width; x += 1) {
+    for (let x = leftKeep; x < rightKeep; x += 1) {
       const dark = darkAt(x, y);
-      if (dark) {
-        darkPixels += 1;
-        run += 1;
-        if (run > longestRun) longestRun = run;
-      } else {
-        run = 0;
-      }
       if (dark !== prev) transitions += 1;
       prev = dark;
     }
+    if (transitions < Math.max(12, (rightKeep - leftKeep) / 18)) continue;
 
-    const darkFrac = darkPixels / width;
-    const dotted =
-      transitions > Math.max(18, width / 14) &&
-      darkFrac > 0.02 &&
-      darkFrac < 0.28 &&
-      longestRun < Math.max(10, width * 0.04);
-
-    if (!dotted) continue;
-
-    for (let x = 0; x < width; x += 1) {
+    for (let x = leftKeep; x < rightKeep; x += 1) {
       if (!darkAt(x, y)) continue;
-      let blob = 1;
       let left = x;
-      while (left > 0 && darkAt(left - 1, y)) {
-        left -= 1;
-        blob += 1;
-      }
+      while (left > leftKeep && darkAt(left - 1, y)) left -= 1;
       let right = x;
-      while (right < width - 1 && darkAt(right + 1, y)) {
-        right += 1;
-        blob += 1;
-      }
-      if (blob <= 6) {
+      while (right < rightKeep - 1 && darkAt(right + 1, y)) right += 1;
+      if (right - left <= 5) {
         for (let px = left; px <= right; px += 1) {
           const i = (y * width + px) * 4;
           data[i] = data[i + 1] = data[i + 2] = 255;
         }
       }
+      x = right;
     }
   }
 }
 
 /**
- * Enlarge, flatten to ink-on-paper, and remove receipt dotted leaders
- * so printed and kachi bills read cleaner. Runs only in the browser.
+ * Flatten a photo or PNG onto paper-white, crop to the bill,
+ * and clear dotted price leaders. Stays on this device.
  */
 export async function preprocessForOcr(source: Blob | HTMLCanvasElement): Promise<HTMLCanvasElement> {
-  let canvas: HTMLCanvasElement;
+  let drawn: HTMLCanvasElement;
   if (source instanceof HTMLCanvasElement) {
-    canvas = toCanvas(source);
+    drawn = drawOnWhite(source);
   } else {
     const image = await loadImage(source);
-    canvas = toCanvas(image);
+    drawn = drawOnWhite(image);
     URL.revokeObjectURL(image.src);
   }
 
+  const canvas = cropToInk(drawn);
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new Error("This browser cannot prepare images.");
 
   const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  grayscaleAndContrast(frame.data);
-  eraseDottedLeaders(frame.data, canvas.width, canvas.height);
+  grayscale(frame.data);
+  eraseMidlineDots(frame.data, canvas.width, canvas.height);
   ctx.putImageData(frame, 0, 0);
   return canvas;
 }
