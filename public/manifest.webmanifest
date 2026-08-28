@@ -1,0 +1,16 @@
+{
+  "name": "BillSheet",
+  "short_name": "BillSheet",
+  "description": "Scan shop bills on this device and open them as a sheet.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f4f0",
+  "theme_color": "#1c1917",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
